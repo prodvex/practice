@@ -51,7 +51,7 @@ public sealed class BookingStore(IConfiguration configuration)
         await connection.OpenAsync(ct);
         const string sql = """
             SELECT b.BookingId, b.UserId, b.SeatId, b.TariffId, b.StartUtc, b.EndUtc, b.Status,
-                   (SELECT COALESCE(SUM(p.AmountRub), 0) FROM dbo.Payments p WHERE p.BookingId=b.BookingId AND p.PaymentStatus <> 'REFUNDED')
+                   (SELECT COALESCE(SUM(p.AmountRub), 0) FROM dbo.Payments p WHERE p.BookingId=b.BookingId AND p.PaymentStatus IN ('PENDING','PAID'))
             FROM dbo.Bookings b WHERE b.SeatId=@seatId ORDER BY b.StartUtc
             """;
         await using var cmd = new SqlCommand(sql, connection);
@@ -77,7 +77,7 @@ public sealed class BookingStore(IConfiguration configuration)
         var end = request.EndUtc.UtcDateTime;
         if (end <= start || end - start > TimeSpan.FromDays(7))
             return new(null, BookingError.Invalid, "Invalid interval (max 7 days).");
-        if (start.Second != 0 || end.Second != 0 || start.Millisecond != 0 || end.Millisecond != 0)
+        if (start.Ticks % TimeSpan.TicksPerMinute != 0 || end.Ticks % TimeSpan.TicksPerMinute != 0)
             return new(null, BookingError.Invalid, "Use full-minute timestamps.");
 
         await using var connection = new SqlConnection(ConnectionString);

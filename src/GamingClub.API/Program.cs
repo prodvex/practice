@@ -2,6 +2,7 @@ using GamingClub.API;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<BookingStore>();
@@ -10,6 +11,8 @@ builder.Services.AddSingleton<SessionStore>();
 builder.Services.AddSingleton<SessionExtensionStore>();
 builder.Services.AddSingleton<AuthStore>();
 builder.Services.AddSingleton<BookingAccess>();
+builder.Services.AddSingleton<CancellationStore>();
+builder.Services.AddSingleton<AdminStore>();
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -28,6 +31,22 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         };
     });
 builder.Services.AddAuthorization();
+// A small in-memory protection against repeated password attempts.
+// For multi-instance deployments use a shared limiter and trusted forwarded IPs.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("auth", context => RateLimitPartition.GetFixedWindowLimiter(
+        partitionKey: context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        factory: _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 8,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        }));
+});
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -41,6 +60,8 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.UseRouting();
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -51,7 +72,7 @@ app.MapPost("/api/auth/register", async (RegisterRequest request, AuthStore auth
     var user = outcome.User;
     return Results.Ok(new AuthResponse(tokens.Issue(user), "Bearer", 7200,
         user.UserId, user.Login, user.Role, user.DisplayName));
-}).WithName("RegisterVisitor");
+}).WithName("RegisterVisitor").RequireRateLimiting("auth");
 
 app.MapPost("/api/auth/login", async (LoginRequest request, AuthStore auth, TokenService tokens, CancellationToken ct) =>
 {
@@ -60,7 +81,7 @@ app.MapPost("/api/auth/login", async (LoginRequest request, AuthStore auth, Toke
     var user = outcome.User;
     return Results.Ok(new AuthResponse(tokens.Issue(user), "Bearer", 7200,
         user.UserId, user.Login, user.Role, user.DisplayName));
-}).WithName("LoginUser");
+}).WithName("LoginUser").RequireRateLimiting("auth");
 
 app.MapGet("/api/me", (ClaimsPrincipal principal) => Results.Ok(new
 {
@@ -90,6 +111,24 @@ app.MapPost("/api/bookings", async (AuthenticatedBookingRequest request, ClaimsP
         BookingError.Invalid => Results.BadRequest(new { error = result.Message }),
         BookingError.NotFound => Results.NotFound(new { error = result.Message }),
         BookingError.Conflict => Results.Conflict(new { error = result.Message }),
+        _ => Results.Problem()
+    };
+}).RequireAuthorization();
+
+// An authenticated visitor may cancel only their own, not-yet-started booking.
+app.MapPost("/api/bookings/{bookingId:int}/cancel", async (int bookingId,
+    ClaimsPrincipal principal, BookingAccess access, CancellationStore store, CancellationToken ct) =>
+{
+    if (!int.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
+        return Results.Unauthorized();
+    if (!await access.IsOwnerAsync(bookingId, userId, ct))
+        return Results.NotFound();
+    var result = await store.CancelAsync(bookingId, ct);
+    return result.Error switch
+    {
+        CancellationError.None => Results.Ok(result),
+        CancellationError.NotFound => Results.NotFound(new { error = result.Message }),
+        CancellationError.Conflict => Results.Conflict(new { error = result.Message }),
         _ => Results.Problem()
     };
 }).RequireAuthorization();
@@ -137,6 +176,48 @@ app.MapGet("/api/admin/reports/occupancy", async (DateTimeOffset from, DateTimeO
         return Results.BadRequest(new { error = "Period must be positive and at most 31 days." });
     return Results.Ok(await db.GetReportAsync(from.UtcDateTime, to.UtcDateTime, ct));
 }).RequireAuthorization(policy => policy.RequireRole("ADMIN"));
+
+// Administrative endpoints: JWT ADMIN role is required on every route.
+var admin = app.MapGroup("/api/admin").RequireAuthorization(policy => policy.RequireRole("ADMIN"));
+
+admin.MapPost("/bookings/{bookingId:int}/cancel", async (int bookingId,
+    CancellationStore store, CancellationToken ct) =>
+{
+    var result = await store.CancelAsync(bookingId, ct);
+    return result.Error switch
+    {
+        CancellationError.None => Results.Ok(result),
+        CancellationError.NotFound => Results.NotFound(new { error = result.Message }),
+        CancellationError.Conflict => Results.Conflict(new { error = result.Message }),
+        _ => Results.Problem()
+    };
+});
+
+admin.MapGet("/bookings", async (AdminStore db, CancellationToken ct) =>
+    Results.Ok(await db.RecentBookingsAsync(ct)));
+
+admin.MapGet("/tariffs", async (AdminStore db, CancellationToken ct) =>
+    Results.Ok(await db.AllTariffsAsync(ct)));
+
+admin.MapPost("/tariffs", async (CreateTariffRequest request, AdminStore db, CancellationToken ct) =>
+{
+    var result = await db.CreateTariffAsync(request, ct);
+    return result.Success
+        ? Results.Created($"/api/admin/tariffs/{result.Id}", result)
+        : Results.BadRequest(new { error = result.Message });
+});
+
+admin.MapPost("/tariffs/{tariffId:int}/deactivate", async (int tariffId, AdminStore db, CancellationToken ct) =>
+    await db.DeactivateTariffAsync(tariffId, ct) ? Results.NoContent() : Results.NotFound());
+
+admin.MapGet("/reports/occupancy.csv", async (DateTimeOffset from, DateTimeOffset to,
+    OccupancyStore db, CancellationToken ct) =>
+{
+    if (to <= from || to - from > TimeSpan.FromDays(31))
+        return Results.BadRequest(new { error = "Period must be positive and at most 31 days." });
+    var report = await db.GetReportAsync(from.UtcDateTime, to.UtcDateTime, ct);
+    return Results.File(CsvReport.Export(report), "text/csv; charset=utf-8", "gamingclub-occupancy.csv");
+});
 
 app.MapGet("/health", () => Results.Ok(new
 {
